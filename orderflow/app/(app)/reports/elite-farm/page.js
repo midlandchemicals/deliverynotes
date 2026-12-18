@@ -10,9 +10,9 @@ import { byMonth, noteNet, noteLines, customerNameOf, loadReportNotes } from '@/
 import { generateCommissionPDF } from '@/lib/pdf'
 import MonthPicker from '../MonthPicker'
 
-// Elite Farm commission is decided per ORDER. Velcourt orders are asked
-// "is this an Elite Farm order?" when they're entered; orders for a customer
-// marked Elite Farm count automatically. The answer and the agreed rate are
+// Elite Farm commission is recorded per ORDER. Every Velcourt order, and every
+// order for a customer marked Elite Farm, goes on automatically; a customer can
+// also be set to be asked on each order. The decision and the agreed rate are
 // both saved on the order, so the statement is the same every time it's run.
 const GROUP = 'Elite Farm'
 const RATES = [10, 15]
@@ -152,8 +152,8 @@ export default function EliteFarmPage() {
         </p>
       ) : (
         <p className="hint" style={{ marginTop: 0 }}>
-          Every order on this statement was marked as an {GROUP} order — Velcourt orders are asked when they’re entered
-          ({askCount} customer{askCount === 1 ? '' : 's'} set to ask), and orders for {alwaysCount} customer{alwaysCount === 1 ? '' : 's'} count automatically.
+          Every Velcourt order goes onto this statement automatically, as do orders for {alwaysCount} customer{alwaysCount === 1 ? '' : 's'} set
+          to <b>Every order</b>{askCount > 0 ? <> ({askCount} other customer{askCount === 1 ? ' is' : 's are'} asked on each order)</> : null}.
           If one here isn’t an {GROUP} order, use <b>Not an {GROUP} order</b> on it.
         </p>
       )}
@@ -293,8 +293,8 @@ export default function EliteFarmPage() {
           <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 560, textAlign: 'left' }}>
             <h2 style={{ marginBottom: 6 }}>{GROUP} — customer settings</h2>
             <p className="hint" style={{ marginTop: 0, marginBottom: 12 }}>
-              <b>Ask on each order</b> brings up “Is this an {GROUP} order?” whenever an order is entered for that customer
-              (Velcourt). <b>Every order</b> puts all their orders on the statement automatically (the {GROUP} customer itself).
+              <b>Every order</b> puts all their orders on the statement automatically (Velcourt, and the {GROUP} customer itself).
+              <b>Ask on each order</b> brings up “Is this an {GROUP} order?” whenever an order is entered for that customer.
             </p>
             <div style={{ maxHeight: 380, overflowY: 'auto', border: '1px solid var(--line)', borderRadius: 9 }}>
               {customers.map((c) => {

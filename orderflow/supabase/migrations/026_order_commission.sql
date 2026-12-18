@@ -16,8 +16,8 @@ alter table customers add column if not exists commission_ask boolean not null d
 
 create index if not exists orders_commission_idx on orders (commission_group) where commission_group <> '';
 
--- Velcourt is asked about on every order.
-update customers set commission_ask = true where name ilike '%velcourt%';
+-- Every Velcourt order is an Elite Farm order — no question asked.
+update customers set commission_group = 'Elite Farm', commission_ask = false where name ilike '%velcourt%';
 
 -- Customers named Elite Farm count on every order (as the old report assumed).
 update customers set commission_group = 'Elite Farm'
