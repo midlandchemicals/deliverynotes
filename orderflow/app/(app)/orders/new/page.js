@@ -225,12 +225,14 @@ export default function NewOrderPage() {
     setLines((ls) => [...ls, line])
   }
 
-  // How a customer's orders relate to Elite Farm commission. The Velcourt name
-  // check means the question is asked even before migration 026 is run.
+  // How a customer's orders relate to Elite Farm commission. Every Velcourt
+  // order is an Elite Farm order, so Velcourt counts automatically (no popup) —
+  // matched by name as well, so it holds whatever the customer settings say.
   function commissionModeOf(c) {
     if (!c) return 'never'
     if (String(c.commission_group || '').trim().toLowerCase() === 'elite farm') return 'always'
-    if (c.commission_ask || /velcourt/i.test(c.name || '')) return 'ask'
+    if (/velcourt/i.test(c.name || '')) return 'always'
+    if (c.commission_ask) return 'ask'
     return 'never'
   }
 
