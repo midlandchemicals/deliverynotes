@@ -285,6 +285,12 @@ export default function OrderDetailPage() {
       notes: editInfo.notes,
       customer_snapshot: snapshot,
     }
+    // Only sent when it was actually changed, so editing other details still
+    // works on a database that hasn't had migration 026 yet.
+    if (editInfo.commission !== undefined && editInfo.commission !== (order.commission_group || '')) {
+      patch.commission_group = editInfo.commission
+      if (editInfo.commission !== 'Elite Farm') patch.commission_rate = null
+    }
     if (!ok(await supabase.from('orders').update(patch).eq('id', id), 'saving order details')) return
     setOrder({ ...order, ...patch })
     setInvoiceTo(splitContact(snapshot.details || '').address)
@@ -903,7 +909,7 @@ export default function OrderDetailPage() {
         <StepHead n={1} title={`${order.order_no} — check the details`} state={reviewState(1)}>
           <StatusBadge status={order.status} />
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button className="btn btn-g btn-sm" onClick={() => { const c = orderContact(order) || {}; setEditInfo({ po_ref: order.po_ref || '', ref2: order.ref2 || '', order_date: order.order_date || '', requested_date: order.requested_date || '', notes: order.notes || '', contact: { name: c.name || '', email: c.email || '', phone: c.phone || '' }, details: order.customer_snapshot?.details || '', deliver: order.customer_snapshot?.deliver || '' }) }}>✏️ Edit details</button>
+            <button className="btn btn-g btn-sm" onClick={() => { const c = orderContact(order) || {}; setEditInfo({ po_ref: order.po_ref || '', ref2: order.ref2 || '', commission: order.commission_group || '', order_date: order.order_date || '', requested_date: order.requested_date || '', notes: order.notes || '', contact: { name: c.name || '', email: c.email || '', phone: c.phone || '' }, details: order.customer_snapshot?.details || '', deliver: order.customer_snapshot?.deliver || '' }) }}>✏️ Edit details</button>
             <button className="btn btn-g btn-sm" onClick={() => router.push('/orders')}>← Back to log</button>
           </div>
         </StepHead>
@@ -918,6 +924,14 @@ export default function OrderDetailPage() {
                 <input className="mono" type="date" value={editInfo.order_date} onChange={(e) => setEditInfo((x) => ({ ...x, order_date: e.target.value }))} /></div>
               <div className="field"><label>Requested delivery date</label>
                 <input className="mono" type="date" value={editInfo.requested_date} onChange={(e) => setEditInfo((x) => ({ ...x, requested_date: e.target.value }))} /></div>
+              {(order.commission_group || /velcourt|elite\s*farm/i.test(order.customer_snapshot?.name || '')) && (
+                <div className="field"><label>Elite Farm order?</label>
+                  <select value={editInfo.commission} onChange={(e) => setEditInfo((x) => ({ ...x, commission: e.target.value }))}>
+                    {!editInfo.commission && <option value="">Not answered</option>}
+                    <option value="Elite Farm">Yes — subject to commission</option>
+                    <option value="none">No — not an Elite Farm order</option>
+                  </select></div>
+              )}
             </div>
             <div className="row c2" style={{ marginTop: 4 }}>
               <div className="field">
@@ -973,6 +987,11 @@ export default function OrderDetailPage() {
           <Info label="Customer" value={order.customer_snapshot?.name} />
           <Info label="Customer Order Number" value={order.po_ref || '—'} />
           {order.ref2 && <Info label="Additional Ref" value={order.ref2} />}
+          {(order.commission_group === 'Elite Farm' || order.commission_group === 'none') && (
+            <Info label="Elite Farm" value={order.commission_group === 'Elite Farm'
+              ? `Yes — subject to commission${order.commission_rate ? ` at ${Number(order.commission_rate)}%` : ''}`
+              : 'No — not an Elite Farm order'} />
+          )}
           <Info label="Ordered" value={`${prettyDate(order.order_date)}${order.requested_date ? ` · required ${prettyDate(order.requested_date)}` : ''}`} />
         </div>
         )}

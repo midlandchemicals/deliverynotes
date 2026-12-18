@@ -1,6 +1,7 @@
 'use client'
 import { useEffect, useMemo, useState } from 'react'
 import { useRouter } from 'next/navigation'
+import Link from 'next/link'
 import { createClient } from '@/lib/supabase/client'
 import { prettyDate, fmt } from '@/lib/calc'
 import { ok, toast, toastError } from '@/lib/notify'
@@ -9,6 +10,10 @@ import { byMonth, noteNet, noteLines, customerNameOf, loadReportNotes } from '@/
 import { generateCommissionPDF } from '@/lib/pdf'
 import MonthPicker from '../MonthPicker'
 
+// Elite Farm commission is decided per ORDER. Velcourt orders are asked
+// "is this an Elite Farm order?" when they're entered; orders for a customer
+// marked Elite Farm count automatically. The answer and the agreed rate are
+// both saved on the order, so the statement is the same every time it's run.
 const GROUP = 'Elite Farm'
 const RATES = [10, 15]
 const money = (n) => '£' + (Math.round((n || 0) * 100) / 100).toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -21,19 +26,19 @@ export default function EliteFarmPage() {
   const [loadError, setLoadError] = useState('')
   const [orphaned, setOrphaned] = useState(0)
   const [duplicates, setDuplicates] = useState(0)
+  const [needsMigration, setNeedsMigration] = useState(false)
   const [customers, setCustomers] = useState([])
   const [letterheads, setLetterheads] = useState([])
   const [current, setCurrent] = useState('')
   const [extra, setExtra] = useState(new Set())
-  const [rates, setRates] = useState({})        // delivery-note id -> 10 | 15
-  const [showPicker, setShowPicker] = useState(false)
+  const [showSettings, setShowSettings] = useState(false)
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
     (async () => {
       const [n, c, lh] = await Promise.all([
         loadReportNotes(supabase),
-        supabase.from('customers').select('id, name, commission_group').order('name'),
+        supabase.from('customers').select('id, name, commission_group, commission_ask').order('name'),
         // Logos are fetched for the one letterhead we print on, at that moment.
         supabase.from('letterheads').select('id, name, company, color, address, footer').order('name'),
       ])
@@ -41,37 +46,19 @@ export default function EliteFarmPage() {
       setNotes(n.notes)
       setOrphaned(n.orphaned || 0)
       setDuplicates(n.duplicates || 0)
+      setNeedsMigration(n.commissionColumns === false || !!c.error)
       setCustomers(c.data || [])
       setLetterheads(lh.data || [])
     })()
   }, [])
 
-  // Which customers count. Anything already tagged wins; otherwise a name that
-  // mentions the group is offered as a sensible starting point.
-  const tagged = useMemo(() => new Set(
-    customers.filter((c) => (c.commission_group || '').trim().toLowerCase() === GROUP.toLowerCase()).map((c) => c.id),
-  ), [customers])
-  const anyTagged = tagged.size > 0
-  const nameLooksElite = (n) => /\belite\b/i.test(String(n || ''))
-  const isGroupCustomer = (name) => {
-    const c = customers.find((x) => (x.name || '').trim().toLowerCase() === String(name || '').trim().toLowerCase())
-    if (anyTagged) return !!c && tagged.has(c.id)
-    return nameLooksElite(name)   // nothing tagged yet — fall back to the name
-  }
-
-  const groupNotes = useMemo(
-    () => (notes || []).filter((n) => isGroupCustomer(customerNameOf(n))),
-    [notes, customers, tagged],
-  )
+  const groupNotes = useMemo(() => (notes || []).filter((n) => n.commissionGroup === GROUP), [notes])
   const months = useMemo(() => byMonth(groupNotes), [groupNotes])
-
   useEffect(() => { if (!current && months.length) setCurrent(months[0].key) }, [months, current])
 
-  // The rate is agreed per order, so it lives on the delivery note.
-  const rateFor = (noteId) => rates[noteId] || null
-  const setRate = (noteId, r) => setRates((s) => ({ ...s, [noteId]: s[noteId] === r ? null : r }))
-  const monthCommission = (m) => m.notes.reduce((a, n) => a + (rateFor(n.id) ? (noteNet(n) * rateFor(n.id)) / 100 : 0), 0)
-  const monthUnrated = (m) => m.notes.filter((n) => !rateFor(n.id)).length
+  const rateFor = (n) => n.commissionRate || null
+  const monthCommission = (m) => m.notes.reduce((a, n) => a + (rateFor(n) ? (noteNet(n) * rateFor(n)) / 100 : 0), 0)
+  const monthUnrated = (m) => m.notes.filter((n) => !rateFor(n)).length
   const chosen = useMemo(() => {
     const keys = [current, ...extra].filter(Boolean)
     // Oldest first: a multi-month report reads forwards through the year.
@@ -80,12 +67,33 @@ export default function EliteFarmPage() {
   const missingRate = chosen.filter((m) => monthUnrated(m) > 0)
   const month = months.find((m) => m.key === current)
 
-  async function setCommissionGroup(id, on) {
+  // The agreed rate is saved on the order — ticking the same rate again clears it.
+  async function setRate(n, r) {
+    const next = n.commissionRate === r ? null : r
+    const res = await supabase.from('orders').update({ commission_rate: next }).eq('id', n.order_id)
+    if (!ok(res, 'saving the commission rate')) return
+    setNotes((list) => list.map((x) => (x.order_id === n.order_id ? { ...x, commissionRate: next } : x)))
+  }
+
+  // Take an order off the statement — e.g. a back-filled Velcourt order that
+  // wasn't an Elite Farm one. Recorded as 'none' so it is never re-added.
+  async function removeFromStatement(n) {
+    if (!confirm(`Take ${n.doc_no} (${customerNameOf(n)}) off the ${GROUP} commission statement?\n\nIt will be recorded as not an ${GROUP} order. You can change it back from the order page.`)) return
+    const res = await supabase.from('orders').update({ commission_group: 'none', commission_rate: null }).eq('id', n.order_id)
+    if (!ok(res, 'updating the order')) return
+    setNotes((list) => list.map((x) => (x.order_id === n.order_id ? { ...x, commissionGroup: 'none', commissionRate: null } : x)))
+    toast(`${n.doc_no} taken off the statement`)
+  }
+
+  // Per-customer setting: every order counts, ask on each order, or never.
+  const modeOf = (c) => ((c.commission_group || '').trim().toLowerCase() === GROUP.toLowerCase() ? 'always' : c.commission_ask ? 'ask' : 'never')
+  async function setMode(c, mode) {
+    const patch = { commission_group: mode === 'always' ? GROUP : '', commission_ask: mode === 'ask' }
     setBusy(true)
-    const res = await supabase.from('customers').update({ commission_group: on ? GROUP : '' }).eq('id', id)
+    const res = await supabase.from('customers').update(patch).eq('id', c.id)
     setBusy(false)
     if (!ok(res, 'saving the customer')) return
-    setCustomers((cs) => cs.map((c) => (c.id === id ? { ...c, commission_group: on ? GROUP : '' } : c)))
+    setCustomers((cs) => cs.map((x) => (x.id === c.id ? { ...x, ...patch } : x)))
   }
 
   async function generate() {
@@ -100,7 +108,7 @@ export default function EliteFarmPage() {
     const ilex = full || head
     const payload = chosen.map((m) => {
       const rows = m.notes.flatMap((n) => {
-        const rate = rateFor(n.id)
+        const rate = rateFor(n)
         return noteLines(n).map((l) => ({ ...l, rate, commission: (l.net * rate) / 100 }))
       })
       return {
@@ -119,6 +127,8 @@ export default function EliteFarmPage() {
 
   const grandNet = chosen.reduce((a, m) => a + m.net, 0)
   const grandCom = chosen.reduce((a, m) => a + monthCommission(m), 0)
+  const askCount = customers.filter((c) => modeOf(c) === 'ask').length
+  const alwaysCount = customers.filter((c) => modeOf(c) === 'always').length
 
   return (
     <div>
@@ -126,19 +136,25 @@ export default function EliteFarmPage() {
         <div>
           <h1>{GROUP} Commission</h1>
           <div className="sub">
-            Commission payable on delivery notes to {GROUP} customers · {groupNotes.length} note{groupNotes.length === 1 ? '' : 's'} on file
+            Orders marked as {GROUP} orders · {groupNotes.length} delivery note{groupNotes.length === 1 ? '' : 's'} on file
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button className="btn btn-g" onClick={() => setShowPicker(true)}>⚙ Which customers count</button>
+          <button className="btn btn-g" onClick={() => setShowSettings(true)}>⚙ Customer settings</button>
           <button className="btn btn-g" onClick={() => router.push('/')}>← Dashboard</button>
         </div>
       </div>
 
-      {!anyTagged && (
-        <p className="hint" style={{ background: '#FCF4E2', border: '1px solid var(--warn, #B07E28)', borderRadius: 8, padding: '9px 12px', color: '#7A5511', fontWeight: 600 }}>
-          ⚠ No customers have been marked as {GROUP} yet, so this is guessing from any customer whose name contains
-          “Elite”. Use <b>Which customers count</b> to set them properly.
+      {needsMigration ? (
+        <p className="hint" style={{ background: '#FBEEEC', border: '1px solid var(--bad, #C24E42)', borderRadius: 8, padding: '10px 12px', color: '#8A2B22', fontWeight: 600 }}>
+          ⚠ The database hasn’t been updated for per-order commission yet. Run <span className="mono">026_order_commission.sql</span> in
+          Supabase — until then this page can’t tell which orders are {GROUP} orders.
+        </p>
+      ) : (
+        <p className="hint" style={{ marginTop: 0 }}>
+          Every order on this statement was marked as an {GROUP} order — Velcourt orders are asked when they’re entered
+          ({askCount} customer{askCount === 1 ? '' : 's'} set to ask), and orders for {alwaysCount} customer{alwaysCount === 1 ? '' : 's'} count automatically.
+          If one here isn’t an {GROUP} order, use <b>Not an {GROUP} order</b> on it.
         </p>
       )}
 
@@ -174,14 +190,15 @@ export default function EliteFarmPage() {
                   is set here rather than for the month as a whole. */}
               {month.notes.map((n) => {
                 const net = noteNet(n)
-                const rate = rateFor(n.id)
+                const rate = rateFor(n)
                 const lines = noteLines(n)
                 return (
                   <div key={n.id} style={{ border: `1px solid ${rate ? 'var(--line)' : 'var(--warn, #B07E28)'}`, borderRadius: 11, padding: '12px 14px', marginBottom: 10 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', alignItems: 'flex-start' }}>
                       <div style={{ minWidth: 0 }}>
                         <div style={{ fontWeight: 700, color: 'var(--heading)', fontSize: 14 }}>
-                          {n.doc_no} <span className="muted" style={{ fontWeight: 500, fontSize: 12.5 }}>· {prettyDate(n.doc_date)}</span>
+                          <Link href={`/orders/${n.order_id}`} style={{ color: 'inherit' }}>{n.doc_no}</Link>
+                          {' '}<span className="muted" style={{ fontWeight: 500, fontSize: 12.5 }}>· {prettyDate(n.doc_date)}</span>
                         </div>
                         <div style={{ fontSize: 12.5, marginTop: 2 }}>
                           {customerNameOf(n)}
@@ -192,7 +209,7 @@ export default function EliteFarmPage() {
                         <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--muted)' }}>Rate:</span>
                         {RATES.map((r) => (
                           <label key={r} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, textTransform: 'none', letterSpacing: 0, fontWeight: 700, fontSize: 13, cursor: 'pointer', margin: 0 }}>
-                            <input type="checkbox" checked={rate === r} onChange={() => setRate(n.id, r)}
+                            <input type="checkbox" checked={rate === r} onChange={() => setRate(n, r)}
                               style={{ width: 'auto', height: 16, accentColor: 'var(--accent)' }} />
                             {r}%
                           </label>
@@ -238,6 +255,9 @@ export default function EliteFarmPage() {
                         ))}
                       </tbody>
                     </table>
+                    <div style={{ textAlign: 'right', marginTop: 6 }}>
+                      <button className="btn btn-g btn-sm" onClick={() => removeFromStatement(n)}>Not an {GROUP} order</button>
+                    </div>
                   </div>
                 )
               })}
@@ -268,30 +288,31 @@ export default function EliteFarmPage() {
         </button>
       </div>
 
-      {showPicker && (
-        <div className="modal-bg" onClick={() => !busy && setShowPicker(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 480, textAlign: 'left' }}>
-            <h2 style={{ marginBottom: 6 }}>Which customers count as {GROUP}?</h2>
+      {showSettings && (
+        <div className="modal-bg" onClick={() => !busy && setShowSettings(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 560, textAlign: 'left' }}>
+            <h2 style={{ marginBottom: 6 }}>{GROUP} — customer settings</h2>
             <p className="hint" style={{ marginTop: 0, marginBottom: 12 }}>
-              Tick every customer whose orders earn {GROUP} commission. This is what the report uses — once anything is
-              ticked, the guess based on the name stops being used.
+              <b>Ask on each order</b> brings up “Is this an {GROUP} order?” whenever an order is entered for that customer
+              (Velcourt). <b>Every order</b> puts all their orders on the statement automatically (the {GROUP} customer itself).
             </p>
-            <div style={{ maxHeight: 360, overflowY: 'auto', border: '1px solid var(--line)', borderRadius: 9 }}>
+            <div style={{ maxHeight: 380, overflowY: 'auto', border: '1px solid var(--line)', borderRadius: 9 }}>
               {customers.map((c) => {
-                const on = tagged.has(c.id)
+                const mode = modeOf(c)
                 return (
-                  <label key={c.id} style={{ display: 'flex', alignItems: 'center', gap: 9, padding: '9px 12px', borderBottom: '1px solid var(--line)', textTransform: 'none', letterSpacing: 0, fontWeight: 500, fontSize: 13, cursor: 'pointer', margin: 0 }}>
-                    <input type="checkbox" checked={on} disabled={busy}
-                      onChange={(e) => setCommissionGroup(c.id, e.target.checked)}
-                      style={{ width: 'auto', height: 16, accentColor: 'var(--accent)' }} />
-                    <span style={{ color: on ? 'var(--accent)' : 'var(--ink)', fontWeight: on ? 700 : 500 }}>{c.name}</span>
-                    {!on && nameLooksElite(c.name) && <span style={{ fontSize: 10.5, color: 'var(--warn, #B07E28)' }}>· name mentions Elite</span>}
-                  </label>
+                  <div key={c.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 12px', borderBottom: '1px solid var(--line)', flexWrap: 'wrap' }}>
+                    <span style={{ flex: 1, minWidth: 160, fontSize: 13, color: mode === 'never' ? 'var(--ink)' : 'var(--accent)', fontWeight: mode === 'never' ? 500 : 700 }}>{c.name}</span>
+                    <div className="theme-tog" style={{ background: 'var(--field-bg)' }}>
+                      {[['never', 'No'], ['ask', 'Ask on each order'], ['always', 'Every order']].map(([k, label]) => (
+                        <button key={k} className={mode === k ? 'on' : ''} disabled={busy} onClick={() => mode !== k && setMode(c, k)}>{label}</button>
+                      ))}
+                    </div>
+                  </div>
                 )
               })}
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 14 }}>
-              <button className="btn btn-a" onClick={() => setShowPicker(false)}>Done</button>
+              <button className="btn btn-a" onClick={() => setShowSettings(false)}>Done</button>
             </div>
           </div>
         </div>
