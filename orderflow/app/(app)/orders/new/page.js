@@ -47,6 +47,11 @@ export default function NewOrderPage() {
   const [monthAsked, setMonthAsked] = useState(false)
   const [monthModal, setMonthModal] = useState(false)
   const [monthPick, setMonthPick] = useState('') // '' falls back to the order's own month
+  // Elite Farm commission: '' = not asked / not applicable, 'Elite Farm' = yes,
+  // 'none' = asked and it isn't. Velcourt (or any customer set to "ask") is
+  // asked as soon as it's chosen; Elite Farm's own customers count automatically.
+  const [commission, setCommission] = useState('')
+  const [eliteAsk, setEliteAsk] = useState(false)
   const [lines, setLines] = useState([])
   const [notes, setNotes] = useState('')
   const [availableByProduct, setAvailableByProduct] = useState({})
@@ -220,6 +225,15 @@ export default function NewOrderPage() {
     setLines((ls) => [...ls, line])
   }
 
+  // How a customer's orders relate to Elite Farm commission. The Velcourt name
+  // check means the question is asked even before migration 026 is run.
+  function commissionModeOf(c) {
+    if (!c) return 'never'
+    if (String(c.commission_group || '').trim().toLowerCase() === 'elite farm') return 'always'
+    if (c.commission_ask || /velcourt/i.test(c.name || '')) return 'ask'
+    return 'never'
+  }
+
   function pickCustomer(id) {
     setCustomerId(id)
     setCustomerCatalog([])
@@ -227,6 +241,11 @@ export default function NewOrderPage() {
     setPending({})
     loadAvailablePackaging(id)
     const c = customers.find((x) => x.id === id)
+    // Decide Elite Farm straight away: automatic for Elite Farm's own customers,
+    // a question for Velcourt, nothing for everyone else.
+    const mode = commissionModeOf(c)
+    setCommission(mode === 'always' ? 'Elite Farm' : '')
+    setEliteAsk(mode === 'ask')
     if (!c) return
     // One address pool; the same list serves both invoice and delivery pickers.
     const list = unifiedAddresses(c)
@@ -308,6 +327,10 @@ export default function NewOrderPage() {
   }
 
   function goToStep2() {
+    // A Velcourt order can't go further until someone has said whether it's an
+    // Elite Farm order — that decides whether commission is owed on it.
+    const cust = customers.find((x) => x.id === customerId)
+    if (commissionModeOf(cust) === 'ask' && !commission) { setEliteAsk(true); return }
     // It prints on the delivery note, so it has to be captured up front.
     if (!poRef.trim()) {
       toastError('Enter the Customer No before carrying on — it prints on their delivery note')
@@ -425,7 +448,7 @@ export default function NewOrderPage() {
         useNo = bumped === useNo ? nextNo(useNo) : bumped
         continue
       }
-      ;({ data, error } = await supabase.from('orders').insert({
+      const row = {
         order_no: useNo,
         customer_id: customerId || null,
         customer_snapshot: {
@@ -444,7 +467,18 @@ export default function NewOrderPage() {
         lines,
         created_by: user?.id || null,
         added_by: user?.email || null,
-      }).select('id').single())
+      }
+      // Elite Farm answer — only sent when there is one, so ordinary orders save
+      // exactly as before.
+      if (commission) row.commission_group = commission
+      ;({ data, error } = await supabase.from('orders').insert(row).select('id').single())
+      // Database not yet updated for per-order commission: save the order
+      // without it rather than lose it, and say so.
+      if (error && row.commission_group && /commission_group/.test(error.message || '')) {
+        delete row.commission_group
+        ;({ data, error } = await supabase.from('orders').insert(row).select('id').single())
+        if (!error) alert('Order saved, but the Elite Farm answer could not be stored — the database needs migration 026 running. Mark it on the order page once that is done.')
+      }
       // 23505 = unique violation (someone grabbed the number between our check and insert)
       if (error && error.code === '23505') { error = null; data = null; useNo = nextNo(useNo); continue }
       break
@@ -477,6 +511,23 @@ export default function NewOrderPage() {
             <Field label="Customer">
               <Combobox options={customerOptions} value={customerId} onSelect={pickCustomer} placeholder="Type customer name to search…" />
             </Field>
+            {(() => {
+              const mode = commissionModeOf(customers.find((x) => x.id === customerId))
+              if (!customerId || mode === 'never') return null
+              const yes = commission === 'Elite Farm'
+              return (
+                <div className={'elite-chip' + (yes ? ' yes' : commission === 'none' ? ' no' : ' pending')}>
+                  <span>
+                    {yes ? <><b>Elite Farm order</b> — commission applies; it will appear on the Elite Farm statement.</>
+                      : commission === 'none' ? <><b>Not an Elite Farm order</b> — no commission.</>
+                      : <><b>Elite Farm?</b> Not answered yet.</>}
+                  </span>
+                  {mode === 'ask' && (
+                    <button type="button" className="btn btn-g btn-sm" onClick={() => setEliteAsk(true)}>{commission ? 'Change' : 'Answer'}</button>
+                  )}
+                </div>
+              )
+            })()}
           </Section>
 
           <Section n={2} title="Order details" state={sectionState(2)}>
@@ -841,6 +892,34 @@ export default function NewOrderPage() {
         availableByProduct={availableByProduct}
         onDone={handleProductAdded}
       />
+
+      {/* Velcourt: is this an Elite Farm order? Asked as soon as the customer is chosen. */}
+      {eliteAsk && (
+        <div className="modal-bg">
+          <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 460, textAlign: 'left' }}>
+            <h2 style={{ marginBottom: 6 }}>Is this an Elite Farm order?</h2>
+            <p className="hint" style={{ marginTop: 0, marginBottom: 16 }}>
+              Elite Farm orders are <b>subject to commission</b> and go onto the monthly Elite Farm commission statement.
+              Choose <b>No</b> for an ordinary {customers.find((x) => x.id === customerId)?.name || 'Velcourt'} order.
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
+              <button className="btn btn-a" style={{ justifyContent: 'flex-start' }}
+                onClick={() => { setCommission('Elite Farm'); setEliteAsk(false) }}>
+                Yes — Elite Farm order (subject to commission)
+              </button>
+              <button className="btn btn-g" style={{ justifyContent: 'flex-start' }}
+                onClick={() => { setCommission('none'); setEliteAsk(false) }}>
+                No — not an Elite Farm order
+              </button>
+            </div>
+            {commission && (
+              <div style={{ marginTop: 12, textAlign: 'center' }}>
+                <button className="btn btn-g btn-sm" onClick={() => setEliteAsk(false)}>Keep my earlier answer</button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Admin-only: which month should this order count towards on the reports? */}
       {monthModal && (

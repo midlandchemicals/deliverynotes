@@ -35,3 +35,4 @@ a new numbered file appears here — run just that one.
 | 023_report_exclude.sql | (no longer used — dropping an order from the Ilex report is now a one-off in the browser, not a saved flag; safe to skip) |
 | 024_soft_delete_orders.sql | soft-delete (`deleted_at`) — deleted orders go to a recoverable Trash instead of being destroyed |
 | 025_supplier_contacts.sql | contact name / email / phone for each supplier on the Purchasing page |
+| 026_order_commission.sql | Elite Farm commission decided per order (asked on every Velcourt order), rate saved; back-fills all past Velcourt orders onto the statement |
